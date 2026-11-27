@@ -23,11 +23,15 @@ interface UpdaterHarness {
 
 // Load the actual compiled updater with an isolated VS Code host. All disk/network
 // work stays real; only the app-install and quit boundaries are replaced by spies.
-function createHarness(directory: string, events: string[], acceptInstall = false, cancelOnProgress = false, versions = { installed: 'test', published: 'test' }, developmentBuild = false): UpdaterHarness {
+function createHarness(directory: string, events: string[], acceptInstall = false, cancelOnProgress = false, versions = { installed: 'test', published: 'test' }, developmentBuild = false, platform: NodeJS.Platform = 'darwin'): UpdaterHarness {
 	const filename = path.resolve(__dirname, '../updates.js');
 	const localRequire = createRequire(filename);
 	const exports = {};
 	const module = { exports };
+	// These install fixtures model a packaged Mac app independently of the test
+	// runner. A per-harness process keeps platform cases isolated from each other.
+	const hostProcess = Object.create(process) as NodeJS.Process;
+	Object.defineProperty(hostProcess, 'platform', { value: platform });
 	let harness: UpdaterHarness;
 	const vscode = {
 		l10n: { t: (value: string) => value },
@@ -65,7 +69,7 @@ module.exports.harness = {
  checksum: sha256File
 };`, {
 		module, exports, require: (name: string) => name === 'vscode' ? vscode : localRequire(name),
-		process, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+		process: hostProcess, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
 		directory, events, versions, developmentBuild
 	}, { filename });
 	harness = (module.exports as { harness: UpdaterHarness }).harness;
@@ -109,6 +113,33 @@ test('stopping before download cleans partial files and releases the lock withou
 		assert.deepEqual({ events, files: fs.readdirSync(directory) }, {
 			events: ['backboard.updateCancellable:true', 'lock', 'unlock', 'backboard.updateCancellable:false', 'backboard.updateAvailable:false'], files: []
 		});
+	} finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('Linux refuses in-place installation before locking, staging, or quitting', async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'backboard-update-linux-install-'));
+	try {
+		const events: string[] = [];
+		const updater = createHarness(directory, events, true, false, { installed: '3.1.32', published: '3.1.32' }, false, 'linux');
+		await updater.install({ version: '3.1.32', url: 'http://unused.invalid/update' });
+		assert.deepEqual({ events, files: fs.readdirSync(directory) }, {
+			events: ['warning:Automatic update install is only available from the packaged Backboard Studio app.'],
+			files: []
+		});
+	} finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('Linux update checks explain the unsupported in-place path and offer a manual download', async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'backboard-update-linux-manual-'));
+	try {
+		const events: string[] = [];
+		const updater = createHarness(directory, events, false, false, { installed: '3.1.32', published: '3.1.32' }, false, 'linux');
+		await updater.testUpdate();
+		assert.deepEqual(events, [
+			'warning:In-place updates are only available on macOS and Windows.',
+			'unlock', 'backboard.updateAvailable:true', 'confirm'
+		]);
+		assert.deepEqual(fs.readdirSync(directory), []);
 	} finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 

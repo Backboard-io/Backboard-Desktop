@@ -24,12 +24,22 @@ on:
         required: false
         default: '3.1.32'
         type: string
+      platform:
+        description: Platform to build (targeted retries leave other jobs running)
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - linux
+          - intel
 
 permissions:
   contents: read
 
 concurrency:
-  group: prod-release
+  # Targeted retries run alongside the original all-platform release.
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.platform != 'all' && format('prod-release-{0}', inputs.platform) || 'prod-release' }}
   cancel-in-progress: false
 
 jobs:
@@ -67,6 +77,7 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
   macos:
+    if: ${{ github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'intel' }}
     name: macOS ${{ matrix.arch }}
     needs: prepare
     strategy:
@@ -235,6 +246,7 @@ jobs:
           compression-level: 0
 
   linux:
+    if: ${{ github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux' }}
     name: Linux x86_64
     needs: prepare
     runs-on: ubuntu-24.04
