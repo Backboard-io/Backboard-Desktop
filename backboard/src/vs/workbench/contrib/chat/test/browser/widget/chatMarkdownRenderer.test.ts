@@ -229,12 +229,14 @@ suite('ChatMarkdownRenderer', () => {
 		};
 		assert.deepStrictEqual({
 			svg: shown(`Done.\n\n![Apple](${bucket}/apple.svg)\n\nSaved to \`generated-images/generated-b72bb587fc46.svg\`.`),
+			extensionless: shown(`![Apple](${bucket}/apple)\n\nSaved to \`generated-images/generated-b72bb587fc46.svg\`.`),
 			raster: shown(`![Dog](${bucket}/dog.png)\n\nSaved to \`generated-images/generated-1.png\`.`),
 			notSaved: shown(`![Apple](${bucket}/apple.svg)`),
 			outsideFolder: shown(`![Apple](${bucket}/apple.svg)\n\nSaved to \`generated-images/../../../etc/apple.svg\`.`),
 			noFolder: shown(`![Apple](${bucket}/apple.svg)\n\nSaved to \`generated-images/apple.svg\`.`, false),
 		}, {
 			svg: '/workspace/project/generated-images/generated-b72bb587fc46.svg',
+			extensionless: '/workspace/project/generated-images/generated-b72bb587fc46.svg',
 			raster: `${bucket}/dog.png`,
 			notSaved: `${bucket}/apple.svg`,
 			outsideFolder: `${bucket}/apple.svg`,

@@ -267,7 +267,7 @@ export class ChatContentMarkdownRenderer implements IMarkdownRenderer {
 				continue;
 			}
 			const copy = resolvePath(folder, saved);
-			if (!isBackboardGeneratedImage(uri) || !uri.path.toLowerCase().endsWith('.svg') || !isEqualOrParent(copy, folder)) {
+			if (!isBackboardGeneratedImage(uri) || !isEqualOrParent(copy, folder)) {
 				continue;
 			}
 			image.dataset.mediaUrl = src;
