@@ -1,32 +1,18 @@
 name: Prod Release
 
-# Every push to prod builds, signs and publishes Backboard Studio for Apple
-# silicon, Intel macOS, Windows x64 and Linux x64 as one GitHub release.
+# Backfill stable 3.1.32 for Intel macOS and Linux from the reviewed prod commit.
+# Apple silicon 3.1.32 is already published. Windows uses its separate release
+# infrastructure. This workflow uploads validation evidence and build artifacts;
+# it does not create GitHub releases or publish S3 objects.
 #
-# The version is backboardVersion in backboard/product.json; bump it in the
-# commit you push. A version whose v<version> tag already exists is refused,
-# so a push that forgets the bump fails fast instead of overwriting a release.
-#
-# Windows builds from the branch in the WINDOWS_RELEASE_REF repository
-# variable (default: windows), which carries the Windows-only signing and
-# packaging fixes. Set the variable to prod to build Windows from the pushed
-# commit instead.
-#
-# Repository secrets:
-#   MACOS_CERTIFICATE_P12_BASE64      base64 Developer ID Application .p12
-#   MACOS_CERTIFICATE_PASSWORD        password for that .p12
-#   APPLE_NOTARIZATION_KEY_P8_BASE64  base64 App Store Connect API key (.p8)
-#   APPLE_NOTARIZATION_KEY_ID
-#   APPLE_NOTARIZATION_ISSUER_ID
-#   BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET
-#   BACKBOARD_POSTHOG_KEY             optional; product analytics key stamped into product.json
-#   CUA_DRIVER_POSTHOG_KEY            optional; computer-use driver telemetry key
-#   plus the Azure secrets release-windows.yml already uses.
-# Repository variables:
-#   BACKBOARD_UPDATE_MANIFEST_BASE_URL  update feed stamped into the macOS app
-#   BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS   optional; live update signing key(s) from
-#                                       `publish.mjs keygen`. Unset = live updates off.
-#   WINDOWS_RELEASE_REF                 optional, see above
+# Required macOS secrets:
+#   MACOS_CERTIFICATE_P12_BASE64, MACOS_CERTIFICATE_PASSWORD
+#   APPLE_NOTARIZATION_KEY_P8_BASE64, APPLE_NOTARIZATION_KEY_ID
+#   APPLE_NOTARIZATION_ISSUER_ID, BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET
+# Optional secrets: BACKBOARD_POSTHOG_KEY, CUA_DRIVER_POSTHOG_KEY
+# Repository variables: BACKBOARD_UPDATE_MANIFEST_BASE_URL,
+#   BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS, BACKBOARD_LIVE_UPDATE_MANIFEST_BASE_URL,
+#   BACKBOARD_LIVE_UPDATE_EVENTS_URL
 
 on:
   push:
@@ -34,8 +20,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Override the version from product.json (for example, 3.1.24)
+        description: Version for the missing-platform stable release
         required: false
+        default: '3.1.32'
         type: string
 
 permissions:
@@ -65,16 +52,18 @@ jobs:
             echo "Prod releases must run from the prod branch (got ${GITHUB_REF})." >&2
             exit 1
           fi
-          version="${VERSION_OVERRIDE:-$(node -p "require('./backboard/product.json').backboardVersion")}"
-          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: ${version}" >&2
+          # Push events have no workflow_dispatch inputs. The matching original
+          # source still says 3.1.27, so this backfill needs an explicit fallback.
+          version="${VERSION_OVERRIDE:-3.1.32}"
+          if [[ "${version}" != "3.1.32" ]]; then
+            echo "This missing-platform release is restricted to 3.1.32." >&2
             exit 1
           fi
           if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null; then
-            echo "Tag v${version} already exists. Bump backboardVersion in backboard/product.json." >&2
+            echo "Tag v${version} already exists; review existing release artifacts before rebuilding." >&2
             exit 1
           fi
-          echo "Releasing Backboard Studio ${version}"
+          echo "Building Backboard Studio ${version} for Intel macOS and Linux"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
   macos:
@@ -84,10 +73,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: aarch64
-            runner: macos-15
-          # Building on Intel hardware avoids the cross-compile toolchain
-          # problems of producing an x86_64 app on Apple silicon.
           - arch: x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
@@ -96,16 +81,19 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       ARCH: ${{ matrix.arch }}
       CHANNEL: stable
-      # Keep the build scripts from sourcing a developer's local release.env.
+      EXPECTED_TEAM_ID: M4UYB6AG86
+      SKIP_SIGNING: '0'
+      SKIP_NOTARIZATION: '0'
       BACKBOARD_RELEASE_ENV_FILE: /nonexistent
       BACKBOARD_UPDATE_MANIFEST_BASE_URL: ${{ vars.BACKBOARD_UPDATE_MANIFEST_BASE_URL }}
       BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET }}
-      # Stamped into product.json by the packaging script (scripts/live-updates/stamp-product.mjs).
       BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS: ${{ vars.BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS }}
       BACKBOARD_LIVE_UPDATE_MANIFEST_BASE_URL: ${{ vars.BACKBOARD_LIVE_UPDATE_MANIFEST_BASE_URL }}
       BACKBOARD_LIVE_UPDATE_EVENTS_URL: ${{ vars.BACKBOARD_LIVE_UPDATE_EVENTS_URL }}
-      # Compiled into the computer-use driver; without it the driver sends no telemetry.
       CUA_DRIVER_POSTHOG_KEY: ${{ secrets.CUA_DRIVER_POSTHOG_KEY }}
+      CUA_DRIVER_RS_TELEMETRY_ENABLED: 'false'
+      CUA_TELEMETRY_ENABLED: 'false'
+      CARGO_BUILD_JOBS: '2'
       APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
       APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
       GITHUB_TOKEN: ${{ github.token }}
@@ -114,23 +102,6 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           lfs: true
-
-      # The source ships without analytics keys; release builds stamp
-      # Backboard's from the BACKBOARD_POSTHOG_KEY secret (if set).
-      - name: Stamp analytics key
-        shell: bash
-        env:
-          BACKBOARD_POSTHOG_KEY: ${{ secrets.BACKBOARD_POSTHOG_KEY }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const key = (process.env.BACKBOARD_POSTHOG_KEY || "").trim();
-            if (!key) { console.log("BACKBOARD_POSTHOG_KEY is not set; this build ships without product analytics."); process.exit(0); }
-            const file = "backboard/product.json";
-            const product = JSON.parse(fs.readFileSync(file, "utf8"));
-            product.backboardAnalytics = { ...product.backboardAnalytics, posthogKey: key };
-            fs.writeFileSync(file, JSON.stringify(product, null, "\t") + "\n");
-          '
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -143,6 +114,30 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.14
+
+      - name: Set up pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt
+          rustup default 1.97.1
+          rustup target add --toolchain 1.97.1 x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Stamp analytics key
+        env:
+          BACKBOARD_POSTHOG_KEY: ${{ secrets.BACKBOARD_POSTHOG_KEY }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const key = (process.env.BACKBOARD_POSTHOG_KEY || "").trim();
+            if (!key) { console.log("BACKBOARD_POSTHOG_KEY is not set; this build ships without product analytics."); process.exit(0); }
+            const file = "backboard/product.json";
+            const product = JSON.parse(fs.readFileSync(file, "utf8"));
+            product.backboardAnalytics = { ...product.backboardAnalytics, posthogKey: key };
+            fs.writeFileSync(file, JSON.stringify(product, null, "\t") + "\n");
+          '
 
       - name: Write signing material
         env:
@@ -157,27 +152,84 @@ jobs:
               exit 1
             fi
           done
-          # Same layout package_vscode_update_macos.sh expects in SIGNING_DIR.
+          umask 077
           signing_dir="${RUNNER_TEMP}/signing"
           mkdir -p "${signing_dir}"
-          chmod 700 "${signing_dir}"
           printf '%s' "${P12_BASE64}" | base64 --decode > "${signing_dir}/developer-id-application.p12"
           printf '%s' "${P12_PASSWORD}" > "${signing_dir}/p12-password.txt"
           printf '%s' "${ASC_KEY_BASE64}" | base64 --decode > "${signing_dir}/AuthKey_${APPLE_NOTARIZATION_KEY_ID}.p8"
-          echo "SIGNING_DIR=${signing_dir}" >> "${GITHUB_ENV}"
+          # The packaging script reads these paths, not SIGNING_DIR.
+          printf 'P12_PATH=%s\n' "${signing_dir}/developer-id-application.p12" >> "${GITHUB_ENV}"
+          printf 'P12_PASSWORD_PATH=%s\n' "${signing_dir}/p12-password.txt" >> "${GITHUB_ENV}"
+          printf 'ASC_KEY_PATH=%s\n' "${signing_dir}/AuthKey_${APPLE_NOTARIZATION_KEY_ID}.p8" >> "${GITHUB_ENV}"
+
+      - name: Build native Intel computer-use driver
+        run: |
+          set -euo pipefail
+          bash backboard/scripts/build-cua-driver.sh 2>&1 | tee "${RUNNER_TEMP}/macos-driver-build.log"
+          driver="backboard/extensions/backboard/bin/cua-driver"
+          test -x "${driver}"
+          lipo "${driver}" -verify_arch x86_64
+          test "$(lipo -archs "${driver}")" = x86_64
+          "${driver}" --version
 
       - name: Build, sign, notarize and validate
-        run: ./scripts/build_vscode_release_macos.sh
+        run: |
+          set -euo pipefail
+          ./scripts/build_vscode_release_macos.sh 2>&1 | tee "${RUNNER_TEMP}/macos-build.log"
+
+      - name: Verify packaged native driver and collect provenance
+        run: |
+          set -euo pipefail
+          output_dir="${GITHUB_WORKSPACE}/vscode-release/${VERSION}/${ARCH}"
+          app="${output_dir}/dmg/Backboard Studio.app"
+          driver="${app}/Contents/Resources/app/extensions/backboard/bin/cua-driver"
+          cli="${app}/Contents/Resources/app/extensions/backboard/bin/backboard-cli-ts"
+          test -x "${driver}"
+          test -x "${cli}"
+          {
+            for binary in "${driver}" "${cli}"; do
+              file "${binary}"
+              lipo "${binary}" -verify_arch x86_64
+              test "$(lipo -archs "${binary}")" = x86_64
+              codesign --verify --strict --verbose=2 "${binary}"
+              team="$(codesign -dvvv "${binary}" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2; exit }')"
+              test "${team}" = "${EXPECTED_TEAM_ID}"
+              shasum -a 256 "${binary}"
+            done
+            "${driver}" --version
+            "${cli}" --version
+            "${cli}" --runtime-info
+          } 2>&1 | tee "${output_dir}/native-runtime-checks.log"
+          cp "${app}/Contents/Resources/app/backboard-build-info.json" "${output_dir}/build-info.json"
+          (cd "${output_dir}" && shasum -a 256 "Backboard-Studio-${ARCH}.dmg" > SHA256SUMS)
 
       - name: Remove signing material
         if: always()
         run: rm -rf "${RUNNER_TEMP}/signing"
 
-      - name: Upload DMG
+      - name: Preserve macOS build logs
+        if: always()
+        run: |
+          set -euo pipefail
+          output_dir="vscode-release/${VERSION}/${ARCH}"
+          mkdir -p "${output_dir}"
+          for log in macos-build.log macos-driver-build.log; do
+            if [[ -f "${RUNNER_TEMP}/${log}" ]]; then
+              cp "${RUNNER_TEMP}/${log}" "${output_dir}/${log}"
+            fi
+          done
+
+      - name: Upload Intel DMG and validation evidence
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: vscode-release/${{ needs.prepare.outputs.version }}/${{ matrix.arch }}/Backboard-Studio-${{ matrix.arch }}.dmg
+          name: release-macos-x86_64
+          path: |
+            vscode-release/${{ needs.prepare.outputs.version }}/x86_64/*.dmg
+            vscode-release/${{ needs.prepare.outputs.version }}/x86_64/*.json
+            vscode-release/${{ needs.prepare.outputs.version }}/x86_64/*.log
+            vscode-release/${{ needs.prepare.outputs.version }}/x86_64/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
@@ -191,30 +243,33 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       ARCH: x86_64
       CHANNEL: stable
+      NODE_VERSION: 24.21.0
+      BUN_VERSION: 1.3.14
+      BUILD_JOBS: '4'
       BACKBOARD_RELEASE_ENV_FILE: /nonexistent
       BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.BACKBOARD_GITHUB_OAUTH_CLIENT_SECRET }}
-      # Passed into the build container and stamped into product.json.
       BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS: ${{ vars.BACKBOARD_LIVE_UPDATE_PUBLIC_KEYS }}
       BACKBOARD_LIVE_UPDATE_MANIFEST_BASE_URL: ${{ vars.BACKBOARD_LIVE_UPDATE_MANIFEST_BASE_URL }}
       BACKBOARD_LIVE_UPDATE_EVENTS_URL: ${{ vars.BACKBOARD_LIVE_UPDATE_EVENTS_URL }}
     steps:
-      # The VS Code build plus its dependencies does not fit in the runner's
-      # default free space.
-      - name: Free disk space
+      - name: Free disk space and provision build swap
         run: |
+          set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           docker system prune -af >/dev/null
+          sudo fallocate -l 8G /mnt/backboard-release.swap
+          sudo chmod 600 /mnt/backboard-release.swap
+          sudo mkswap /mnt/backboard-release.swap
+          sudo swapon /mnt/backboard-release.swap
           df -h /
+          free -h
 
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           lfs: true
 
-      # The source ships without analytics keys; release builds stamp
-      # Backboard's from the BACKBOARD_POSTHOG_KEY secret (if set).
       - name: Stamp analytics key
-        shell: bash
         env:
           BACKBOARD_POSTHOG_KEY: ${{ secrets.BACKBOARD_POSTHOG_KEY }}
         run: |
@@ -229,66 +284,52 @@ jobs:
           '
 
       - name: Build in the Linux release container
-        run: ./scripts/build_vscode_release_linux.sh
+        run: |
+          set -euo pipefail
+          ./scripts/build_vscode_release_linux.sh 2>&1 | tee "${RUNNER_TEMP}/linux-build.log"
 
-      - name: Upload Linux packages
+      - name: Test packaged Backboard CLI in Ubuntu 22.04 without network
+        run: |
+          set -euo pipefail
+          output_dir="${GITHUB_WORKSPACE}/linux-release/${VERSION}/${ARCH}"
+          cli_root="$(mktemp -d "${RUNNER_TEMP}/backboard-linux-cli.XXXXXX")"
+          trap 'rm -rf "${cli_root}"' EXIT
+          cli_relative="Backboard-Studio-linux-x86_64/resources/app/extensions/backboard/bin/backboard-cli-ts"
+          tar -xzf "${output_dir}/Backboard-Studio-linux-x86_64.tar.gz" -C "${cli_root}" "${cli_relative}"
+          file "${cli_root}/${cli_relative}"
+          test -x "${cli_root}/${cli_relative}"
+          image_tag="backboard-linux-builder:node-${NODE_VERSION}-bun-${BUN_VERSION}"
+          docker run --rm --platform linux/amd64 --network none \
+            -v "${cli_root}:/qa:ro" \
+            -v "${output_dir}:/evidence" \
+            -e CUA_DRIVER_RS_TELEMETRY_ENABLED=false \
+            -e CUA_TELEMETRY_ENABLED=false \
+            "${image_tag}" bash -c '
+              set -euo pipefail
+              cli=/qa/Backboard-Studio-linux-x86_64/resources/app/extensions/backboard/bin/backboard-cli-ts
+              timeout 30s "${cli}" --version | tee /evidence/packaged-cli-version.log
+              timeout 30s "${cli}" --help > /evidence/packaged-cli-help.log
+              grep -Fq -- "--serve" /evidence/packaged-cli-help.log
+              timeout 30s "${cli}" --runtime-info | tee /evidence/packaged-cli-runtime-info.json
+              python3 -c '\''import json; data=json.load(open("/evidence/packaged-cli-runtime-info.json")); assert data["mode"] == "compiled"; assert data["protocolVersion"] == 1'\''
+            ' 2>&1 | tee "${output_dir}/packaged-cli-startup.log"
+
+      - name: Preserve Linux build log
+        if: always()
+        run: |
+          set -euo pipefail
+          output_dir="linux-release/${VERSION}/${ARCH}"
+          mkdir -p "${output_dir}"
+          if [[ -f "${RUNNER_TEMP}/linux-build.log" ]]; then
+            cp "${RUNNER_TEMP}/linux-build.log" "${output_dir}/linux-build.log"
+          fi
+
+      - name: Upload Linux packages and validation evidence
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: release-linux-x86_64
-          path: |
-            linux-release/${{ needs.prepare.outputs.version }}/x86_64/Backboard-Studio-linux-x86_64.tar.gz
-            linux-release/${{ needs.prepare.outputs.version }}/x86_64/Backboard-Studio-linux-x86_64.deb
+          path: linux-release/${{ needs.prepare.outputs.version }}/x86_64/
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
-
-  windows:
-    name: Windows x64
-    needs: prepare
-    uses: ./.github/workflows/release-windows.yml
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    with:
-      version: ${{ needs.prepare.outputs.version }}
-      channel: stable
-      source_ref: ${{ vars.WINDOWS_RELEASE_REF == 'prod' && github.sha || vars.WINDOWS_RELEASE_REF || 'windows' }}
-    secrets: inherit
-
-  publish:
-    name: Publish GitHub release
-    needs: [prepare, macos, linux, windows]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - name: Download build outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          path: downloads
-
-      - name: Collect release files
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          cp downloads/release-macos-aarch64/Backboard-Studio-aarch64.dmg release/
-          cp downloads/release-macos-x86_64/Backboard-Studio-x86_64.dmg release/
-          cp downloads/release-linux-x86_64/Backboard-Studio-linux-x86_64.tar.gz release/
-          cp downloads/release-linux-x86_64/Backboard-Studio-linux-x86_64.deb release/
-          windows="downloads/Backboard-Studio-${VERSION}-windows-x64-signed"
-          cp "${windows}"/*.exe "${windows}/Backboard-Studio-win32-x64.zip" release/
-          (cd release && sha256sum * > SHA256SUMS)
-          ls -lh release
-
-      - name: Create tag and release
-        run: |
-          set -euo pipefail
-          gh release create "v${VERSION}" release/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "Backboard Studio ${VERSION}" \
-            --generate-notes
